@@ -1,0 +1,16 @@
+{
+  "name": "bse-nse-52week-high",
+  "version": "1.0.0",
+  "private": true,
+  "description": "React app that fetches 52-week high stocks from BSE & NSE official sites and exports to Excel.",
+  "scripts": {
+    "install:all": "npm install && npm --prefix server install && npm --prefix client install",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "dev": "concurrently -n server,client -c blue,green \"npm run dev:server\" \"npm run dev:client\"",
+    "build": "npm --prefix client run build"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}
