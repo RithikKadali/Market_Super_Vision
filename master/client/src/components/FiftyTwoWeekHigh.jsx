@@ -59,6 +59,7 @@ export default function FiftyTwoWeekHigh() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [filter, setFilter] = useState('');
+  const [sort, setSort] = useState({ key: null, dir: 'desc' });
 
   async function load(which) {
     setLoading(true);
@@ -88,11 +89,42 @@ export default function FiftyTwoWeekHigh() {
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return current.rows;
-    return current.rows.filter((r) =>
-      [r.Symbol, r.Name].some((v) => String(v ?? '').toLowerCase().includes(q))
-    );
-  }, [current.rows, filter]);
+    let rows = current.rows;
+    if (q) {
+      rows = rows.filter((r) =>
+        [r.Symbol, r.Name].some((v) =>
+          String(v ?? '').toLowerCase().includes(q)
+        )
+      );
+    }
+    if (sort.key) {
+      const dir = sort.dir === 'asc' ? 1 : -1;
+      rows = [...rows].sort((a, b) => {
+        const av = a[sort.key];
+        const bv = b[sort.key];
+        const aEmpty = av === null || av === undefined || av === '';
+        const bEmpty = bv === null || bv === undefined || bv === '';
+        if (aEmpty && bEmpty) return 0;
+        if (aEmpty) return 1;
+        if (bEmpty) return -1;
+        const an = typeof av === 'number' ? av : parseFloat(av);
+        const bn = typeof bv === 'number' ? bv : parseFloat(bv);
+        if (!Number.isNaN(an) && !Number.isNaN(bn)) {
+          return (an - bn) * dir;
+        }
+        return String(av).localeCompare(String(bv)) * dir;
+      });
+    }
+    return rows;
+  }, [current.rows, filter, sort]);
+
+  function toggleSort(col) {
+    setSort((prev) => {
+      if (prev.key !== col) return { key: col, dir: 'desc' };
+      if (prev.dir === 'desc') return { key: col, dir: 'asc' };
+      return { key: null, dir: 'desc' };
+    });
+  }
 
   function exportExcel(scope) {
     const wb = XLSX.utils.book_new();
@@ -201,9 +233,33 @@ export default function FiftyTwoWeekHigh() {
         <table>
           <thead>
             <tr>
-              {columns.map((c) => (
-                <th key={c}>{c}</th>
-              ))}
+              {columns.map((c) => {
+                const isActive = sort.key === c;
+                const arrow = !isActive
+                  ? '⇅'
+                  : sort.dir === 'desc'
+                  ? '▼'
+                  : '▲';
+                return (
+                  <th
+                    key={c}
+                    className="sortable"
+                    onClick={() => toggleSort(c)}
+                    title={
+                      !isActive
+                        ? 'Sort high → low'
+                        : sort.dir === 'desc'
+                        ? 'Sort low → high'
+                        : 'Clear sort'
+                    }
+                  >
+                    <span className="th-label">{c}</span>
+                    <span className={`sort-arrow ${isActive ? 'active' : ''}`}>
+                      {arrow}
+                    </span>
+                  </th>
+                );
+              })}
             </tr>
           </thead>
           <tbody>

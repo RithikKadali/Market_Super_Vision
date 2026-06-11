@@ -6,6 +6,8 @@ export default function Sidebar({ active, onSelect }) {
   const items = [
     { id: 'dashboard', label: 'Dashboard', icon: '▦' },
     { id: '52w-high', label: '52-Week High Stocks', icon: '▲' },
+    { id: 'news', label: 'News', icon: '📰' },
+    { id: 'analysis', label: 'Analysis', icon: '📊' },
   ];
 
   return (

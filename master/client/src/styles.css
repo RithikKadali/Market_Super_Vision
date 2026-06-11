@@ -139,6 +139,18 @@ button.secondary { background: #475569; }
 button.success { background: #16a34a; }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 
+.link-button {
+  display: inline-block;
+  background: #2563eb;
+  color: #fff;
+  text-decoration: none;
+  padding: 4px 10px;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 1.2;
+}
+.link-button:hover { background: #1d4ed8; }
+
 .tabs { display: flex; gap: 6px; margin-bottom: 12px; }
 .tab {
   padding: 4px 10px;
@@ -177,6 +189,17 @@ th {
   background: #0f172a;
   font-weight: 600;
 }
+th.sortable {
+  cursor: pointer;
+  user-select: none;
+}
+th.sortable:hover { background: #1e293b; }
+.th-label { margin-right: 6px; }
+.sort-arrow {
+  color: #64748b;
+  font-size: 11px;
+}
+.sort-arrow.active { color: #38bdf8; }
 tbody tr:hover { background: #243248; }
 
 input.search {
