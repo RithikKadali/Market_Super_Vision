@@ -16,6 +16,8 @@ const PORT = process.env.PORT || 5174;
 const app = express();
 app.use(cors());
 
+const cheerio = require('cheerio');
+
 // BSE sometimes returns headers with stray whitespace which Node's strict
 // HTTP parser rejects ("Parse Error: Unexpected whitespace after header value").
 // A loose parser agent lets us read the response anyway.
@@ -102,6 +104,239 @@ app.get('/api/nse/52w-high', async (_req, res) => {
     });
   }
 });
+
+// ---------------- NSE IPO ----------------
+// (Legacy NSE IPO endpoint replaced by Zerodha scraper below.)
+
+app.get('/api/ipo/:kind', async (req, res) => {
+  const kind = req.params.kind === 'sme' ? 'sme' : 'mainboard';
+  try {
+    const [data, gmpMap, subMap] = await Promise.all([
+      fetchZerodhaIpos(),
+      fetchGmpMap(),
+      fetchSubscriptionMap(),
+    ]);
+
+    const matchKind = (row) =>
+      kind === 'sme' ? row.ipoType === 'SME' : row.ipoType !== 'SME';
+
+    const enrich = (rows) => attachSubscription(attachGmp(rows.filter(matchKind), gmpMap), subMap);
+
+    res.json({
+      source: 'Zerodha + ipowatch.in (GMP) + chittorgarh (QIB)',
+      kind,
+      fetchedAt: new Date().toISOString(),
+      current: enrich(data.live),
+      upcoming: enrich(data.upcoming),
+      closed: enrich(data.closed),
+    });
+  } catch (err) {
+    console.error(`[IPO/${kind}] fetch failed:`, err.message);
+    res.status(502).json({
+      source: 'Zerodha',
+      kind,
+      error: 'Failed to fetch IPO data',
+      detail: err.message,
+    });
+  }
+});
+
+// ---------------- Zerodha IPO scraper ----------------
+let zerodhaCache = { at: 0, html: '' };
+
+async function fetchZerodhaHtml() {
+  // Cache the HTML for 5 minutes — the page is heavy and changes infrequently.
+  if (Date.now() - zerodhaCache.at < 5 * 60 * 1000 && zerodhaCache.html) {
+    return zerodhaCache.html;
+  }
+  const { data } = await axios.get('https://zerodha.com/ipo/', {
+    timeout: 25000,
+    headers: BROWSER_HEADERS,
+  });
+  zerodhaCache = { at: Date.now(), html: data };
+  return data;
+}
+
+function parseZerodhaSection($, sectionId) {
+  const rows = [];
+  $(`#${sectionId} table tbody tr`).each((_, tr) => {
+    const $tr = $(tr);
+    const $tds = $tr.find('td');
+    if ($tds.length < 5) return;
+
+    const $name = $tds.eq(1);
+    const symbol = $name.find('.ipo-symbol').clone().children().remove().end().text().trim();
+    const ipoType = $name.find('.ipo-type').text().trim() || 'Mainboard';
+    const companyName = $name.find('.ipo-name').text().trim();
+    const link = $name.find('a').attr('href') || '';
+
+    const logo = $tds.eq(0).find('img').attr('src') || '';
+
+    // The Stock/IPO-date cell contains an ISO date in a hidden span; keep it
+    // for sorting and also show the human range Zerodha renders.
+    const $dateCell = $tds.eq(2);
+    const isoOpen = $dateCell.find('.hidden').text().trim();
+    const ipoDateRange = $dateCell.clone().children('.hidden').remove().end().text().trim().replace(/\s+/g, ' ');
+
+    const listingDate = $tds.eq(3).text().trim().replace(/\s+/g, ' ');
+    const priceRange = $tds.eq(4).text().trim().replace(/\s+/g, ' ');
+
+    rows.push({
+      symbol,
+      companyName,
+      ipoType,
+      ipoDate: ipoDateRange,
+      isoOpen,
+      listingDate,
+      priceRange,
+      url: link ? new URL(link, 'https://zerodha.com').toString() : '',
+      logo,
+    });
+  });
+  return rows;
+}
+
+async function fetchZerodhaIpos() {
+  const html = await fetchZerodhaHtml();
+  const $ = cheerio.load(html);
+  return {
+    live: parseZerodhaSection($, 'live-ipo'),
+    upcoming: parseZerodhaSection($, 'upcoming-ipo'),
+    closed: parseZerodhaSection($, 'closed-ipo'),
+  };
+}
+
+// ---------------- GMP (ipowatch.in) ----------------
+let gmpCache = { at: 0, map: new Map() };
+
+function gmpKey(name) {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, '')
+    .replace(/\b(ipo|limited|ltd|industries|india|services|technologies|technology|company|co)\b/g, '')
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+async function fetchGmpMap() {
+  if (Date.now() - gmpCache.at < 5 * 60 * 1000 && gmpCache.map.size) {
+    return gmpCache.map;
+  }
+  const map = new Map();
+  try {
+    const { data: html } = await axios.get(
+      'https://ipowatch.in/ipo-grey-market-premium-latest-ipo-gmp/',
+      { timeout: 25000, headers: BROWSER_HEADERS }
+    );
+    const $ = cheerio.load(html);
+    $('table').first().find('tbody tr').each((i, tr) => {
+      if (i === 0) return; // header row
+      const $tds = $(tr).find('td');
+      if ($tds.length < 3) return;
+      const name = $tds.eq(0).text().trim();
+      const gmp = $tds.eq(1).text().trim();
+      if (!name) return;
+      map.set(gmpKey(name), gmp);
+    });
+    gmpCache = { at: Date.now(), map };
+  } catch (e) {
+    console.error('[GMP] fetch failed:', e.message);
+  }
+  return map;
+}
+
+function attachGmp(rows, gmpMap) {
+  return rows.map((r) => {
+    const candidates = [r.companyName, r.symbol].filter(Boolean);
+    let gmp = '';
+    for (const c of candidates) {
+      const v = gmpMap.get(gmpKey(c));
+      if (v) {
+        gmp = v;
+        break;
+      }
+    }
+    return { ...r, gmp };
+  });
+}
+
+// ---------------- Subscription / QIB (chittorgarh) ----------------
+let subCache = { at: 0, map: new Map() };
+
+async function fetchSubscriptionMap() {
+  if (Date.now() - subCache.at < 60 * 1000 && subCache.map.size) {
+    return subCache.map;
+  }
+  const map = new Map();
+  const year = new Date().getFullYear();
+  const month = new Date().getMonth() + 1;
+  // Cycle through the last two FYs so we cover Jan–Mar of the calendar year.
+  const fys = [`${year - 1}-${String(year).slice(-2)}`, `${year}-${String(year + 1).slice(-2)}`];
+
+  for (const param of ['mainboard', 'sme']) {
+    for (const fy of fys) {
+      const url = `https://webnodejs.chittorgarh.com/cloud/report/data-read/21/1/${month}/${year}/${fy}/0/${param}/0`;
+      try {
+        const { data } = await axios.get(url, {
+          timeout: 25000,
+          headers: { ...BROWSER_HEADERS, Accept: 'application/json' },
+        });
+        if (data?.msg !== 1 || !Array.isArray(data.reportTableData)) continue;
+        for (const row of data.reportTableData) {
+          const symbol = String(row['~nse_symbol'] || '').trim();
+          // Strip span badges (e.g. <span>O</span> for "Open") and other HTML to
+          // get a clean company name suitable for fuzzy matching.
+          const company = String(row.Company || '')
+            .replace(/<span[\s\S]*?<\/span>/gi, '')
+            .replace(/<[^>]+>/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const entry = {
+            qib: row['QIB (x)'],
+            nii: row['NII (x)'],
+            retail: row['Retail (x)'],
+            total: row['Total (x)'],
+            asOf: row['Subscription as on'] || '',
+          };
+          if (symbol) map.set(gmpKey(symbol), entry);
+          if (company) map.set(gmpKey(company), entry);
+        }
+      } catch (e) {
+        console.error(`[sub ${param}/${fy}] fetch failed:`, e.message);
+      }
+    }
+  }
+  subCache = { at: Date.now(), map };
+  return map;
+}
+
+function formatX(v) {
+  if (v === '' || v === null || v === undefined) return '';
+  const n = Number(v);
+  if (!isFinite(n)) return String(v);
+  return `${n}x`;
+}
+
+function attachSubscription(rows, subMap) {
+  return rows.map((r) => {
+    const candidates = [r.symbol, r.companyName].filter(Boolean);
+    let entry = null;
+    for (const c of candidates) {
+      const v = subMap.get(gmpKey(c));
+      if (v) {
+        entry = v;
+        break;
+      }
+    }
+    return {
+      ...r,
+      qib: entry ? formatX(entry.qib) : '',
+      nii: entry ? formatX(entry.nii) : '',
+      retail: entry ? formatX(entry.retail) : '',
+      totalSub: entry ? formatX(entry.total) : '',
+      subAsOf: entry?.asOf || '',
+    };
+  });
+}
 
 // ---------------- BSE ----------------
 // We bypass axios for BSE because some responses include malformed headers
@@ -195,8 +430,315 @@ app.get('/api/bse/52w-high', async (_req, res) => {
   }
 });
 
+// ---------------- Precious Metals (gold) ----------------
+let goldCache = { at: 0, data: null };
+let silverCache = { at: 0, data: null };
+
+async function fetchGoldRates() {
+  if (Date.now() - goldCache.at < 10 * 60 * 1000 && goldCache.data) {
+    return goldCache.data;
+  }
+  const url = 'https://groww.in/gold-rates';
+  const { data: html } = await axios.get(url, {
+    timeout: 25000,
+    headers: BROWSER_HEADERS,
+  });
+
+  function pick(karat) {
+    // Anchor on e.g. ">24K<!-- --> Gold</span>" then grab the next ₹ number.
+    const re = new RegExp(
+      `>${karat}<!--[^]*?\\u20B9</span><span[^>]*>([\\d,]+(?:\\.\\d+)?)`,
+      'i'
+    );
+    const m = html.match(re);
+    if (!m) return null;
+    const per10g = Number(m[1].replace(/,/g, ''));
+    if (!isFinite(per10g)) return null;
+    return { per10g, perGram: +(per10g / 10).toFixed(2) };
+  }
+
+  function pickChange(karat) {
+    const re = new RegExp(
+      `>${karat}<!--[^]*?contentAccent[^>]*><span>([+\\-\\d,.]+)</span><span>\\(<!-- -->([\\d.]+)%`,
+      'i'
+    );
+    const m = html.match(re);
+    if (!m) return {};
+    return {
+      change: Number(m[1].replace(/,/g, '')),
+      changePct: Number(m[2]),
+    };
+  }
+
+  function pickAsOf() {
+    const m = html.match(/contentSecondary bodyBase">([^<]+)<\/div>/);
+    return m ? m[1].replace(/&#x27;/g, "'").trim() : '';
+  }
+
+  const out = {
+    source: 'groww.in',
+    fetchedAt: new Date().toISOString(),
+    asOf: pickAsOf(),
+    '24K': { ...pick('24K'), ...pickChange('24K') },
+    '22K': { ...pick('22K'), ...pickChange('22K') },
+    '18K': { ...pick('18K'), ...pickChange('18K') },
+  };
+  goldCache = { at: Date.now(), data: out };
+  return out;
+}
+
+async function fetchSilverRates() {
+  if (Date.now() - silverCache.at < 10 * 60 * 1000 && silverCache.data) {
+    return silverCache.data;
+  }
+  const url = 'https://groww.in/silver-rates';
+  const { data: html } = await axios.get(url, {
+    timeout: 25000,
+    headers: BROWSER_HEADERS,
+  });
+
+  // Each row format: "<td>1 Gram</td><td>₹246.60</td>...+6.95...(2.90%)...₹239.65"
+  function pickRow(label) {
+    const re = new RegExp(
+      `${label.replace(/ /g, '\\s')}[^]*?\\u20B9([\\d,]+(?:\\.\\d+)?)[^]*?([+\\-][\\d,]+(?:\\.\\d+)?)[^]*?\\(<!-- -->?\\s*([\\d.]+)%`,
+      'i'
+    );
+    const m = html.match(re);
+    if (!m) {
+      // Fallback without the change/% block.
+      const re2 = new RegExp(
+        `${label.replace(/ /g, '\\s')}[^]*?\\u20B9([\\d,]+(?:\\.\\d+)?)`,
+        'i'
+      );
+      const m2 = html.match(re2);
+      if (!m2) return null;
+      return { price: Number(m2[1].replace(/,/g, '')) };
+    }
+    return {
+      price: Number(m[1].replace(/,/g, '')),
+      change: Number(m[2].replace(/,/g, '')),
+      changePct: Number(m[3]),
+    };
+  }
+
+  const perGram = pickRow('1 Gram');
+  const perKg = pickRow('1 Kg');
+
+  const out = {
+    source: 'groww.in',
+    fetchedAt: new Date().toISOString(),
+    perGram: perGram || null,
+    perKg: perKg || null,
+  };
+  silverCache = { at: Date.now(), data: out };
+  return out;
+}
+
+// Yahoo Finance history proxy for a gold ETF chart.
+app.get('/api/gold-history', async (req, res) => {
+  const range = String(req.query.range || '6mo');
+  const interval = String(req.query.interval || '1d');
+  const symbol = String(req.query.symbol || 'GOLDBEES.NS');
+  try {
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+      symbol
+    )}?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(interval)}`;
+    const { data } = await axios.get(url, {
+      timeout: 25000,
+      headers: BROWSER_HEADERS,
+    });
+    const r = data?.chart?.result?.[0];
+    if (!r) throw new Error('No chart data');
+    const ts = r.timestamp || [];
+    const closes = r.indicators?.quote?.[0]?.close || [];
+    const points = ts
+      .map((t, i) => ({ t: t * 1000, c: closes[i] }))
+      .filter((p) => p.c !== null && p.c !== undefined && isFinite(p.c));
+    res.json({
+      symbol: r.meta?.symbol || symbol,
+      currency: r.meta?.currency || 'INR',
+      range,
+      interval,
+      regularPrice: r.meta?.regularMarketPrice ?? null,
+      points,
+    });
+  } catch (err) {
+    console.error('[gold-history] fetch failed:', err.message);
+    res.status(502).json({ error: 'Failed to fetch gold history', detail: err.message });
+  }
+});
+
+// Yahoo Finance history proxy for a silver ETF chart.
+app.get('/api/silver-history', async (req, res) => {
+  const range = String(req.query.range || '6mo');
+  const interval = String(req.query.interval || '1d');
+  const symbol = String(req.query.symbol || 'SILVERBEES.NS');
+  try {
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+      symbol
+    )}?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(interval)}`;
+    const { data } = await axios.get(url, {
+      timeout: 25000,
+      headers: BROWSER_HEADERS,
+    });
+    const r = data?.chart?.result?.[0];
+    if (!r) throw new Error('No chart data');
+    const ts = r.timestamp || [];
+    const closes = r.indicators?.quote?.[0]?.close || [];
+    const points = ts
+      .map((t, i) => ({ t: t * 1000, c: closes[i] }))
+      .filter((p) => p.c !== null && p.c !== undefined && isFinite(p.c));
+    res.json({
+      symbol: r.meta?.symbol || symbol,
+      currency: r.meta?.currency || 'INR',
+      range,
+      interval,
+      regularPrice: r.meta?.regularMarketPrice ?? null,
+      points,
+    });
+  } catch (err) {
+    console.error('[silver-history] fetch failed:', err.message);
+    res.status(502).json({ error: 'Failed to fetch silver history', detail: err.message });
+  }
+});
+
+// ---------------- Buyback / Rights (chittorgarh) ----------------
+let buybackCache = { at: 0, data: null };
+let rightsCache = { at: 0, data: null };
+
+async function fetchChittorgarhReport(reportId) {
+  const year = new Date().getFullYear();
+  const month = new Date().getMonth() + 1;
+  const fys = [
+    `${year - 1}-${String(year).slice(-2)}`,
+    `${year}-${String(year + 1).slice(-2)}`,
+  ];
+  const rows = [];
+  const seen = new Set();
+  for (const fy of fys) {
+    const url = `https://webnodejs.chittorgarh.com/cloud/report/data-read/${reportId}/1/${month}/${year}/${fy}/0/0/0`;
+    try {
+      const { data } = await axios.get(url, {
+        timeout: 25000,
+        headers: { ...BROWSER_HEADERS, Accept: 'application/json' },
+      });
+      if (data?.msg !== 1 || !Array.isArray(data.reportTableData)) continue;
+      for (const r of data.reportTableData) {
+        const id = r['~id'];
+        if (id != null && seen.has(id)) continue;
+        if (id != null) seen.add(id);
+        rows.push(r);
+      }
+    } catch (e) {
+      console.error(`[chittorgarh ${reportId}/${fy}] fetch failed:`, e.message);
+    }
+  }
+  return rows;
+}
+
+app.get('/api/buyback', async (_req, res) => {
+  try {
+    if (Date.now() - buybackCache.at < 10 * 60 * 1000 && buybackCache.data) {
+      return res.json(buybackCache.data);
+    }
+    const rows = await fetchChittorgarhReport(80);
+    const items = rows.map((r) => ({
+      id: r['~id'],
+      company: r['Company Name'],
+      slug: r['~URLRewrite_Folder_Name'] || '',
+      url: r['~URLRewrite_Folder_Name']
+        ? `https://www.chittorgarh.com/ipo/${r['~URLRewrite_Folder_Name']}/${r['~id']}/`
+        : '',
+      logo: r['~compare_image'] || '',
+      recordDate: r['Record Date'] || '',
+      openDate: r['Issue Open'] || '',
+      closeDate: r['Issue Close'] || '',
+      type: r['Buyback Type'] || '',
+      buybackPrice: r['BuyBack price (Rs. Per Share)'],
+      marketPrice: r['Current Market Price (Rs. Per Share)'],
+      sizeShares: r['Issue Size - Shares (Rs. Cr.)'],
+      sizeAmount: r['Issue Size - Amount (Rs. Cr.)'],
+    }));
+    const out = {
+      source: 'chittorgarh.com',
+      fetchedAt: new Date().toISOString(),
+      count: items.length,
+      items,
+    };
+    buybackCache = { at: Date.now(), data: out };
+    res.json(out);
+  } catch (err) {
+    console.error('[buyback] fetch failed:', err.message);
+    res.status(502).json({ error: 'Failed to fetch buyback data', detail: err.message });
+  }
+});
+
+app.get('/api/rights-issue', async (_req, res) => {
+  try {
+    if (Date.now() - rightsCache.at < 10 * 60 * 1000 && rightsCache.data) {
+      return res.json(rightsCache.data);
+    }
+    const rows = await fetchChittorgarhReport(75);
+    const items = rows.map((r) => ({
+      id: r['~id'],
+      company: r['Company Name'],
+      slug: r['~URLRewrite_Folder_Name'] || '',
+      url: r['~URLRewrite_Folder_Name']
+        ? `https://www.chittorgarh.com/ipo/${r['~URLRewrite_Folder_Name']}/${r['~id']}/`
+        : '',
+      logo: r['~compare_image'] || '',
+      recordDate: r['Record Date'] || '',
+      openDate: r['Issue Open'] || '',
+      closeDate: r['Issue Close'] || '',
+      renunciationDate: r['Renunciation of Rights Entitlements'] || '',
+      ratio: r['Rights Issue Ratio'] || '',
+      issuePrice: r['Issue price (Rs. Per Share)'],
+      marketPrice: r['CMP of Share'],
+      cmpRE: r['CMP of Rights Entitlement'],
+      sizeAmount: r['Issue Size (Rs Cr)'],
+    }));
+    const out = {
+      source: 'chittorgarh.com',
+      fetchedAt: new Date().toISOString(),
+      count: items.length,
+      items,
+    };
+    rightsCache = { at: Date.now(), data: out };
+    res.json(out);
+  } catch (err) {
+    console.error('[rights-issue] fetch failed:', err.message);
+    res.status(502).json({ error: 'Failed to fetch rights issue data', detail: err.message });
+  }
+});
+
+app.get('/api/precious-metals', async (_req, res) => {
+  try {
+    const [gold, silver] = await Promise.all([fetchGoldRates(), fetchSilverRates()]);
+    res.json({ ...gold, silver });
+  } catch (err) {
+    console.error('[precious-metals] fetch failed:', err.message);
+    res.status(502).json({ error: 'Failed to fetch gold rates', detail: err.message });
+  }
+});
+
 app.get('/health', (_req, res) => res.json({ ok: true }));
 
-app.listen(PORT, () => {
+const os = require('os');
+
+function getLanIps() {
+  const out = [];
+  const ifs = os.networkInterfaces();
+  for (const name of Object.keys(ifs)) {
+    for (const i of ifs[name] || []) {
+      if (i.family === 'IPv4' && !i.internal) out.push(i.address);
+    }
+  }
+  return out;
+}
+
+app.listen(PORT, '0.0.0.0', () => {
   console.log(`[proxy] listening on http://localhost:${PORT}`);
+  for (const ip of getLanIps()) {
+    console.log(`[proxy]   network: http://${ip}:${PORT}`);
+  }
 });

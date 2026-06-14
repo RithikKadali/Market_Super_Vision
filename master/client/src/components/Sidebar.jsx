@@ -5,9 +5,15 @@ export default function Sidebar({ active, onSelect }) {
 
   const items = [
     { id: 'dashboard', label: 'Dashboard', icon: '▦' },
+    { id: 'precious-metals', label: 'Precious Metals', icon: '🥇' },
     { id: '52w-high', label: '52-Week High Stocks', icon: '▲' },
     { id: 'news', label: 'News', icon: '📰' },
     { id: 'analysis', label: 'Analysis', icon: '📊' },
+    { id: 'ipo', label: 'IPO', icon: '🚀' },
+    { id: 'trading', label: 'Trading', icon: '💹' },
+    { id: 'buyback', label: 'Buy Back', icon: '🔁' },
+    { id: 'rights', label: 'Rights Issue', icon: '🧾' },
+    { id: 'tax-reduction', label: 'Tax Reduction', icon: '💰' },
   ];
 
   return (
