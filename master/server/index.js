@@ -9,10 +9,12 @@ const express = require('express');
 const cors = require('cors');
 const https = require('https');
 const axios = require('axios').default;
+require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') });
 const { CookieJar } = require('tough-cookie');
 const { wrapper } = require('axios-cookiejar-support');
 
 const PORT = process.env.PORT || 5174;
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const app = express();
 app.use(cors());
 
@@ -723,6 +725,121 @@ app.get('/api/precious-metals', async (_req, res) => {
 
 app.get('/health', (_req, res) => res.json({ ok: true }));
 
+async function telegramRequest(method, body) {
+  const { data } = await axios.post(
+    `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`,
+    body,
+    { timeout: 35000 }
+  );
+  return data.result;
+}
+
+const TELEGRAM_COMMAND_GUIDE =
+  '--------------------------\nMarket Super Vision\n\nLive: /ipo_mainboard or /ipo_sme\nClosed: /ipo_mainboard_closed or /ipo_sme_closed';
+
+async function sendTelegramMessage(chatId, text) {
+  return telegramRequest('sendMessage', {
+    chat_id: chatId,
+    text: `${text}\n\n${TELEGRAM_COMMAND_GUIDE}`,
+  });
+}
+
+function splitTelegramMessage(text, maxLength = 3900) {
+  const chunks = [];
+  let current = '';
+  for (const line of text.split('\n')) {
+    if (current && current.length + line.length + 1 > maxLength) {
+      chunks.push(current);
+      current = '';
+    }
+    current += `${current ? '\n' : ''}${line}`;
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+function firstNumber(text) {
+  const match = String(text || '').replace(/,/g, '').match(/(\d+(?:\.\d+)?)/);
+  return match ? Number(match[1]) : NaN;
+}
+
+function lastNumber(text) {
+  const matches = String(text || '').replace(/,/g, '').match(/\d+(?:\.\d+)?/g);
+  return matches?.length ? Number(matches[matches.length - 1]) : NaN;
+}
+
+function formatIpos(kind, rows, status) {
+  const title = kind === 'sme' ? 'SME' : 'Mainboard';
+  const statusLabel = status === 'closed' ? 'closed' : 'live / ongoing';
+  if (!rows.length) return `${title} ${statusLabel} IPOs\n\nNo ${statusLabel} IPOs found.`;
+
+  const lines = rows.map((row, index) => {
+    const gmp = firstNumber(row.gmp);
+    const price = lastNumber(row.priceRange);
+    const gmpPercent = Number.isFinite(gmp) && Number.isFinite(price) && price > 0
+      ? ` (${((gmp / price) * 100).toFixed(2)}%)`
+      : '';
+    const values = [
+      `${index + 1}. ${row.companyName || row.symbol || 'Unknown IPO'}`,
+      row.ipoDate && `IPO date: ${row.ipoDate}`,
+      row.priceRange && `Price: ${row.priceRange}`,
+      row.gmp && `GMP: ${row.gmp}${gmpPercent}`,
+      row.qib && `QIB: ${row.qib}`,
+      row.totalSub && `Total subscription: ${row.totalSub}`,
+    ].filter(Boolean);
+    return values.join('\n');
+  });
+  return `${title} ${statusLabel} IPOs (${rows.length})\n\n${lines.join('\n\n')}`;
+}
+
+async function startTelegramBot() {
+  if (!TELEGRAM_BOT_TOKEN) {
+    console.log('[telegram] disabled; set TELEGRAM_BOT_TOKEN to enable it');
+    return;
+  }
+
+  let offset = 0;
+  console.log('[telegram] bot polling enabled');
+  while (true) {
+    try {
+      const updates = await telegramRequest('getUpdates', { timeout: 30, offset });
+      for (const update of updates) {
+        offset = update.update_id + 1;
+        const message = update.message;
+        if (!message?.text) continue;
+
+        const [rawCommand, requestedKind = 'mainboard'] = message.text.trim().split(/\s+/);
+        const command = rawCommand.toLowerCase();
+        if (command === '/start' || command === '/help') {
+          await sendTelegramMessage(message.chat.id, 'Welcome.');
+          continue;
+        }
+        const ipoCommand = command.match(/^\/ipo_(mainboard|sme)(_(closed))?$/);
+        if (command !== '/ipo' && !ipoCommand) continue;
+
+        const kind = ipoCommand ? ipoCommand[1] : requestedKind.toLowerCase();
+        const status = ipoCommand?.[2] ? 'closed' : 'current';
+        if (!['mainboard', 'sme'].includes(kind)) {
+          await sendTelegramMessage(message.chat.id, 'Invalid IPO command.');
+          continue;
+        }
+
+        await sendTelegramMessage(
+          message.chat.id,
+          `Fetching ${status === 'closed' ? 'closed' : 'live'} IPO data...`
+        );
+        const { data } = await axios.get(`http://127.0.0.1:${PORT}/api/ipo/${kind}`, { timeout: 35000 });
+        for (const chunk of splitTelegramMessage(formatIpos(kind, data[status] || [], status))) {
+          await sendTelegramMessage(message.chat.id, chunk);
+        }
+      }
+    } catch (error) {
+      console.error('[telegram] polling failed:', error.message);
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+    }
+  }
+}
+
 const os = require('os');
 
 function getLanIps() {
@@ -741,4 +858,5 @@ app.listen(PORT, '0.0.0.0', () => {
   for (const ip of getLanIps()) {
     console.log(`[proxy]   network: http://${ip}:${PORT}`);
   }
+  startTelegramBot();
 });

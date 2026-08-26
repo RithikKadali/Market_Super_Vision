@@ -25,6 +25,17 @@ npm run dev
 
 Open http://localhost:5173
 
+## Telegram bot
+
+Create a bot with [@BotFather](https://t.me/BotFather), then set the token in the same PowerShell session before starting the app:
+
+```powershell
+$env:TELEGRAM_BOT_TOKEN = 'your-bot-token'
+npm run dev
+```
+
+Open your bot in Telegram and send `/start`. Then use `/ipo mainboard` or `/ipo sme` to receive the Live / Ongoing IPO table data. The bot replies to the chat that sent the command, so no hard-coded chat ID is required.
+
 ## Features
 
 - Switch between NSE / BSE tabs
